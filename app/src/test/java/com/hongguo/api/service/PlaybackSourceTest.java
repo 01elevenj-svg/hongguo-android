@@ -950,6 +950,22 @@ public class PlaybackSourceTest {
         assertTrue(track.backupUrls.isEmpty());
     }
 
+    @Test public void encryptedRepresentationAlsoCollectsTrustedBackupMirrors() throws Exception {
+        String vid = "7600000000000000003";
+        String backup1 = "https://v2.fqnovelvod.com/enc.mp4";
+        String backup2 = "https://v3.douyinvod.com/enc.mp4";
+        Map<String, Object> encrypted = item("h264", 1080, 1920, "https://v1.qznovelvod.com/enc.mp4", VALID_SPADE);
+        encrypted.put("backup_url", backup1);
+        encrypted.put("backup_url_1", backup2);
+        encrypted.put("backup_url_list", java.util.Arrays.asList(backup1, "https://unexpected.invalid/enc.mp4"));
+        Map<String, Object> model = Json.obj();
+        model.put("video_list", java.util.Collections.singletonList(encrypted));
+        Stream.VideoTrack track = AppSource.parseModel(vid, response(vid, model), "1080p", Long.MAX_VALUE);
+        assertTrue(track.encrypt);
+        assertEquals("https://v1.qznovelvod.com/enc.mp4", track.url);
+        assertEquals(java.util.Arrays.asList(backup1, backup2), track.backupUrls);
+    }
+
     @Test public void inlineEncryptedItemWithoutSpadeIsNotPlayedAsPlaintext() throws Exception {
         List<Object> list = Json.arr();
         list.add(keylessEncryptedItem());

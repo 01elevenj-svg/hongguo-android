@@ -25,6 +25,7 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
@@ -345,19 +346,44 @@ class DramaRepository {
                 track.publicDurationSeconds?.let { duration ->
                     Stream.cachedPath(episode.id, quality, duration)?.let { return@runInterruptible PreparedVideo(episode.id, it, qualityLabel = qualityLabel) }
                 }
+                var activeTrack = track
+                var activeQualityLabel = qualityLabel
                 try {
-                    allocated = ProgressiveMedia.open(track, listener)
+                    allocated = try {
+                        ProgressiveMedia.open(activeTrack, listener)
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                    catch (unsupported: ProgressiveMedia.UnsupportedException) { throw unsupported }
+                    catch (firstOpenError: IOException) {
+                        // 仅取消类 InterruptedIOException 直接退出；若是 CDN 403/5xx/首包读取失败，
+                        // 自动重新拉取一次新直链并重试打开，减少偶发边缘节点故障。
+                        if ((firstOpenError is InterruptedIOException && firstOpenError !is SocketTimeoutException)
+                            || listener.isCancelled() || !context.isActive) {
+                            throw firstOpenError
+                        }
+                        listener.update("resolving", 0, -1)
+                        val refreshed = try {
+                            episode.fetchTrack(seriesId, quality)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            throw firstOpenError
+                        }
+                        context.ensureActive()
+                        activeTrack = refreshed
+                        activeQualityLabel = refreshed.definition.orEmpty().takeUnless { it == "?" }.orEmpty()
+                        ProgressiveMedia.open(activeTrack, listener)
+                    }
                     opening = false
-                    PreparedVideo(episode.id, "", session = allocated, qualityLabel = qualityLabel)
+                    PreparedVideo(episode.id, "", session = allocated, qualityLabel = activeQualityLabel)
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (unsupported: ProgressiveMedia.UnsupportedException) {
                     if (!allowFallback) throw unsupported
                     progress("compatibility", 0, -1)
-                    val path = Stream.prepare(episode.id, quality, track, object : Stream.Progress {
+                    val path = Stream.prepare(episode.id, quality, activeTrack, object : Stream.Progress {
                         override fun update(stage: String, done: Long, total: Long) { if (context.isActive) progress(stage, done, total) }
                         override fun isCancelled(): Boolean = !context.isActive || Thread.currentThread().isInterrupted
                     })
-                    PreparedVideo(episode.id, path, qualityLabel = qualityLabel)
+                    PreparedVideo(episode.id, path, qualityLabel = activeQualityLabel)
                 }
             }
             handedOff = true
@@ -441,6 +467,12 @@ fun readableFailure(error: Throwable, action: String): String {
         hint.contains("bytevc2") -> "该集目前只有本机无法解码的 ByteVC2 片源，重试也无法播放，请选择其他集或稍后再试。"
         hint.contains("官网片源时长与完整分集不符") -> "官网返回的视频时长与本集不符，请选择其他集或稍后重试。"
         hint.contains("无直链") || hint.contains("video_model") || hint.contains("片源") -> "该集片源暂时不可用，可重试或选择其他集。"
+        hint.contains("不受支持的媒体地址") || hint.contains("媒体重定向") -> "媒体节点跳转受限，请重试或切换清晰度。"
+        hint.contains("媒体请求失败（http") -> "${chain.firstOrNull { it.message?.contains("媒体请求失败（HTTP") == true }?.message ?: "媒体请求失败"}，请重试或切换清晰度。"
+        hint.contains("媒体节点暂时不可用") || hint.contains("媒体分段") || hint.contains("媒体连接暂时失败") -> "媒体节点响应异常，请重试或切换清晰度。"
+        hint.contains("app 接口 http") -> "播放接口响应异常，请稍后重试。"
+        hint.contains("未返回播放信息") || hint.contains("未返回播放模型") || hint.contains("未提供本集播放信息") ||
+            hint.contains("未返回播放数据") || hint.contains("未返回所选分集") -> "该集播放信息暂未返回，请重试或选择其他集。"
         hint.contains("解密") || hint.contains("cenc") || hint.contains("decrypt") ||
             hint.contains("封装") || hint.contains("媒体校验") || hint.contains("密钥格式") ||
             hint.contains("媒体索引") || hint.contains("媒体样本") -> "该集媒体格式暂不支持，可重试或选择其他集。"

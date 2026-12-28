@@ -325,6 +325,11 @@ public final class Stream {
                 if (redirects >= 5 || location == null) throw new IOException("媒体重定向异常");
                 try { uri = ProgressiveMedia.trustedMediaUri(uri.resolve(location), true); }
                 catch (IllegalArgumentException invalid) { throw new IOException("媒体重定向异常"); }
+                catch (IOException rejected) {
+                    URI resolved = uri.resolve(location);
+                    if (ProgressiveMedia.isSafePublicHttpsRedirect(resolved)) uri = resolved;
+                    else throw rejected;
+                }
                 connection.disconnect();
             }
             checkCancelled(progress);

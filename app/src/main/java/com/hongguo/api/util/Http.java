@@ -2,6 +2,7 @@ package com.hongguo.api.util;
 
 import java.io.ByteArrayOutputStream;
 import java.io.ByteArrayInputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -91,13 +92,13 @@ public final class Http {
         return send(req, 0, false, Long.MAX_VALUE);
     }
 
-    /** Replay only an idempotent metadata GET, once, within both the request and episode budgets. */
+    /** Replay an idempotent playback metadata request once after a transient disconnect within budget. */
     public static Resp sendPlaybackMetadata(Req req, long episodeDeadline) throws IOException {
         long deadline = Math.min(episodeDeadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(req.timeoutMs));
         try {
             return send(req, 0, true, deadline);
         } catch (SocketException disconnected) {
-            if (!"GET".equals(req.method) || req.body != null || System.nanoTime() >= deadline) throw disconnected;
+            if ((!"GET".equals(req.method) && !"POST".equals(req.method)) || System.nanoTime() >= deadline) throw disconnected;
             return send(req, 0, true, deadline);
         }
     }
@@ -171,22 +172,39 @@ public final class Http {
             InputStream is = (status >= 400) ? conn.getErrorStream() : conn.getInputStream();
             byte[] data = readAll(is, deadline);
             if (playback && data.length != 0 && "gzip".equalsIgnoreCase(conn.getHeaderField("Content-Encoding"))) {
-                data = readAll(new GZIPInputStream(new ByteArrayInputStream(data)), deadline);
+                try {
+                    data = readAll(new GZIPInputStream(new ByteArrayInputStream(data)), deadline);
+                } catch (IOException corruptGzip) {
+                    throw new IOException("压缩响应格式无效");
+                }
             }
             return new Resp(status, data, conn.getHeaderFields());
         } catch (SocketTimeoutException ignored) {
             throw new SocketTimeoutException("网络请求超时");
         } catch (InterruptedIOException ignored) {
             throw new InterruptedIOException("请求已取消或超时");
+        } catch (EOFException eof) {
+            if (playback) throw new SocketException("网络连接中断");
+            throw new IOException("网络请求失败");
         } catch (SocketException failure) {
-            // Only connection refusal/reset is eligible for the playback GET retry. Drop the original URL.
+            // Only transient disconnects/resets are eligible for playback replay. Drop the original URL.
             String message = String.valueOf(failure.getMessage()).toLowerCase(java.util.Locale.ROOT);
-            if (playback && (failure instanceof ConnectException || message.contains("connection reset")
-                    || message.contains("econnreset") || message.contains("broken pipe"))) {
+            if (playback && (failure instanceof ConnectException
+                    || message.contains("connection reset")
+                    || message.contains("econnreset")
+                    || message.contains("broken pipe")
+                    || message.contains("connection abort")
+                    || message.contains("econnaborted")
+                    || message.contains("socket closed")
+                    || message.contains("unexpected end of stream")
+                    || message.contains("timed out")
+                    || message.contains("etimedout"))) {
                 throw new SocketException("网络连接中断");
             }
             throw new IOException("网络请求失败");
-        } catch (IOException ignored) {
+        } catch (IOException failure) {
+            // Preserve explicit local format errors (e.g. invalid gzip) without leaking URLs.
+            if ("压缩响应格式无效".equals(failure.getMessage())) throw failure;
             // Transport exception messages may include signed URLs or response fragments.
             throw new IOException("网络请求失败");
         } finally {

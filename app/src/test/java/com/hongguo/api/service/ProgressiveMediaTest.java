@@ -319,6 +319,58 @@ public class ProgressiveMediaTest {
         assertEquals(0, backup.requests.get());
     }
 
+    @Test public void firstProbeRetriesTransientCdnFailureOnSingleSource() throws Exception {
+        byte[] media = clear(expandMdat(fixture(false), 1024 * 1024));
+        Origin origin = new Origin(media);
+        origin.failStatusOnce.set(2);
+        session = open(origin, false, null);
+        assertEquals(media.length, session.length());
+        assertTrue(origin.requests.get() >= 3);
+    }
+
+    @Test public void encryptedTrackUsesBackupMirrorOnInitialCdnFailure() throws Exception {
+        byte[] encrypted = expandMdat(fixture(false), 1024 * 1024);
+        Origin primary = new Origin(encrypted), backup = new Origin(encrypted);
+        primary.status = 503;
+        Stream.VideoTrack track = new Stream.VideoTrack();
+        track.url = "https://main.qznovelvod.com/encrypted.mp4";
+        track.backupUrls.add("https://backup.fqnovelvod.com/encrypted.mp4");
+        track.encrypt = true;
+        String key = fixtureKey();
+        session = ProgressiveMedia.openTrack(track, root, null, uri -> {
+            if (uri.getHost().equals("main.qznovelvod.com")) return primary.open(uri);
+            if (uri.getHost().equals("backup.fqnovelvod.com")) return backup.open(uri);
+            throw new AssertionError("unexpected origin");
+        }, ignored -> key);
+        assertEquals(1, primary.requests.get());
+        assertTrue(backup.requests.get() >= 1);
+        assertEquals(encrypted.length, session.length());
+    }
+
+    @Test public void publicHttpsRedirectOutsideAllowListSucceedsForSingleSourceWhilePrivateTargetsStayBlocked() throws Exception {
+        byte[] media = clear(expandMdat(fixture(false), 1024 * 1024));
+        Origin primary = new Origin(media), edge = new Origin(media);
+        primary.status = 302;
+        primary.location = "https://edge-node.newprovincecdn.cn/video.mp4";
+        Stream.VideoTrack track = new Stream.VideoTrack();
+        track.url = "https://main.qznovelvod.com/video.mp4";
+        session = ProgressiveMedia.openTrack(track, root, null, uri -> {
+            if (uri.getHost().equals("main.qznovelvod.com")) return primary.open(uri);
+            if (uri.getHost().equals("edge-node.newprovincecdn.cn")) return edge.open(uri);
+            throw new AssertionError("unexpected host: " + uri.getHost());
+        });
+        assertEquals(media.length, session.length());
+        assertTrue(edge.requests.get() >= 1);
+        session.close();
+        session = null;
+
+        assertFalse(ProgressiveMedia.isSafePublicHttpsRedirect(URI.create("https://127.0.0.1/video.mp4")));
+        assertFalse(ProgressiveMedia.isSafePublicHttpsRedirect(URI.create("https://localhost/video.mp4")));
+        assertFalse(ProgressiveMedia.isSafePublicHttpsRedirect(URI.create("https://unexpected.invalid/video.mp4")));
+        assertFalse(ProgressiveMedia.isSafePublicHttpsRedirect(URI.create("http://edge-node.newprovincecdn.cn/video.mp4")));
+        assertTrue(ProgressiveMedia.isSafePublicHttpsRedirect(URI.create("https://edge-node.newprovincecdn.cn/video.mp4")));
+    }
+
     @Test public void cancellingAStalledPrimaryReadDoesNotActivateTheMirror() throws Exception {
         byte[] media = clear(expandMdat(fixture(false), 2 * 1024 * 1024));
         Origin primary = new Origin(media), backup = new Origin(media);
@@ -544,6 +596,7 @@ public class ProgressiveMediaTest {
         volatile String reprDigest, contentDigest, location, retryAfter;
         volatile long total = -1;
         final AtomicInteger failNext = new AtomicInteger();
+        final AtomicInteger failStatusOnce = new AtomicInteger();
         Origin(byte[] bytes) { this.bytes = bytes; }
         public HttpURLConnection open(URI uri) throws IOException {
             requests.incrementAndGet();
@@ -556,6 +609,7 @@ public class ProgressiveMediaTest {
                 public int getResponseCode() throws IOException {
                     lastIfRange = getRequestProperty("If-Range");
                     if (failNext.getAndUpdate(n -> Math.max(0, n - 1)) > 0) throw new IOException("fixture reset");
+                    if (failStatusOnce.getAndUpdate(n -> Math.max(0, n - 1)) > 0) return 503;
                     String[] limits = getRequestProperty("Range").substring(6).split("-");
                     start = Long.parseLong(limits[0]); end = Long.parseLong(limits[1]); return status;
                 }

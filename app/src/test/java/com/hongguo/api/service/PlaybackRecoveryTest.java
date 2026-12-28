@@ -575,4 +575,38 @@ public class PlaybackRecoveryTest {
             assertSame(used.get(1), used.get(2));
         } finally { release.countDown(); worker.shutdownNow(); assertTrue(worker.awaitTermination(3, TimeUnit.SECONDS)); }
     }
+
+    @Test public void staleCachedIdentityRefreshesOnceInSameRequest() throws Exception {
+        emptyCompatibilityRoutes();
+        List<PlaybackDevice.Identity> seen = new ArrayList<>();
+        AppSource.setSinglePlaybackForTest((vid, quality, identity, deadline) -> {
+            seen.add(identity);
+            if ("1".equals(vid)) return track;
+            if (identity.deviceId.endsWith("1")) throw new AppSource.EmptyPlaybackResponseException();
+            return track;
+        });
+        assertSame(track, AppSource.fetch("1", "auto"));
+        assertSame(track, AppSource.fetch("2", "auto"));
+        assertEquals(2, registrations.get());
+        assertEquals(3, seen.size());
+        assertSame(seen.get(0), seen.get(1));
+        assertNotSame(seen.get(0), seen.get(2));
+    }
+
+    @Test public void mediaAndModelErrorsShowSpecificMessagesInsteadOfNetworkBlame() {
+        String redirectMsg = com.hongguo.android.DramaRepositoryKt.readableFailure(
+                new java.io.IOException("不受支持的媒体地址"), "准备播放");
+        assertTrue(redirectMsg.contains("节点跳转受限"));
+        assertFalse(redirectMsg.contains("检查网络"));
+
+        String http403Msg = com.hongguo.android.DramaRepositoryKt.readableFailure(
+                new java.io.IOException("媒体请求失败（HTTP 403）"), "准备播放");
+        assertTrue(http403Msg.contains("HTTP 403"));
+        assertFalse(http403Msg.contains("检查网络"));
+
+        String cdnMsg = com.hongguo.android.DramaRepositoryKt.readableFailure(
+                new java.io.IOException("媒体节点暂时不可用"), "准备播放");
+        assertTrue(cdnMsg.contains("媒体节点响应异常"));
+        assertFalse(cdnMsg.contains("检查网络"));
+    }
 }

@@ -41,6 +41,12 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.net.ssl.SSLException;
+import okhttp3.Call;
+import okhttp3.ConnectionPool;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
 
 /** On-demand Range transport exposing a clear, same-offset virtual MP4 to Media3. No local server. */
 public final class ProgressiveMedia {
@@ -57,10 +63,32 @@ public final class ProgressiveMedia {
     /**
      * 302 落地域白名单。CDN 直链经常先 302 到真正的文件域，各省/各边缘节点用的域不一样；
      * 名单过窄会把正常播放判成「不受支持的媒体地址」（v0.7.34 起出现）。
-     * 每条都对应一次真机观测（bdcgslb.com 为 2026-11-24 实测的调度落地域），仍然要求 https + 443。
+     * 覆盖字节/火山引擎系与国内常见多云融合 CDN 调度落地域，仍然要求 https + 443。
      */
     private static final String[] REDIRECT_DOMAINS = {
-            "vegslb.com", "idouyinvod.com", "smtcdns.com", "bdcgslb.com"};
+            "vegslb.com", "idouyinvod.com", "smtcdns.com", "smtcdns.net", "bdcgslb.com",
+            "bytecdn.cn", "byteimg.com", "bytetos.com", "bytescm.com", "bytefcdnrd.com",
+            "bytevcloudapi.com", "bytegoofy.com", "toutiaovod.com", "ixiguavod.com",
+            "snssdk.com", "pstatp.com", "zjcdn.com", "amemv.com", "volccdn.com", "volcvod.com",
+            "vcloudvod.com", "myqcloud.com", "cdntips.net", "cdntips.com", "qcloudcdn.com",
+            "alikunlun.com", "kunlunsl.com", "kunlunar.com", "kunlunpi.com", "kunlunca.com",
+            "alicdn.com", "wscdns.com", "wsdvs.com", "wsglb0.com", "lxdns.com",
+            "cdnhwc1.com", "cdnhwc2.com", "cdnhwc3.com", "cdnhwc5.com", "hwcdn.net",
+            "bdydns.com", "bcebos.com", "jomodns.com", "ctcdn.cn", "ctdns.cn",
+            "cmvideo.cn", "ksyuncdn.com", "ks-cdn.com", "kingsoft-cdn.com",
+            "ccgslb.com.cn", "ccgslb.net", "cdngslb.com", "dnsv1.com", "trpcdn.net"
+    };
+    private static final String[] BLOCKED_REDIRECT_SUFFIXES = {
+            ".localhost", ".local", ".internal", ".invalid", ".test", ".example", ".lan", ".home", ".arpa"
+    };
+    private static final OkHttpClient MEDIA_HTTP = new OkHttpClient.Builder()
+            .connectionPool(new ConnectionPool(8, 2, TimeUnit.MINUTES))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(true)
+            .build();
     private static final Object CACHE_GUARD = new Object();
     private static final LinkedHashMap<Path, CacheBlock> CACHE = new LinkedHashMap<>(16, .75f, true);
     private static final Set<Path> LIVE_DIRS = new HashSet<>();
@@ -73,6 +101,17 @@ public final class ProgressiveMedia {
     }
     public interface ConnectionFactory {
         HttpURLConnection open(URI uri) throws IOException;
+    }
+    interface RangeTransport {
+        RangeExchange open(URI uri, long from, int count) throws IOException;
+    }
+    interface RangeExchange extends Closeable {
+        int responseCode() throws IOException;
+        String header(String name);
+        long contentLength();
+        InputStream inputStream() throws IOException;
+        void cancel();
+        @Override void close();
     }
     interface ContentKeyResolver { String resolve(String spade); }
 
@@ -87,8 +126,8 @@ public final class ProgressiveMedia {
         checkOpening(progress);
         String root = Config.str("runtime.data_dir", null);
         if (root == null || root.trim().isEmpty()) throw new IOException("媒体存储尚未初始化");
-        return openTrack(track, Paths.get(root).resolve("progressive-cache"), progress,
-                uri -> (HttpURLConnection) uri.toURL().openConnection());
+        return openTrackWithTransport(track, Paths.get(root).resolve("progressive-cache"), progress,
+                OKHTTP_TRANSPORT, spade -> Spade.spadeToKey(spade, 0).key);
     }
 
     // Injectable transport is deliberately package-private; tests never need upstream content or keys.
@@ -98,12 +137,16 @@ public final class ProgressiveMedia {
     }
     static Session openTrack(Stream.VideoTrack track, Path cacheRoot, Stream.Progress progress,
                              ConnectionFactory factory, ContentKeyResolver keyResolver) throws Exception {
+        return openTrackWithTransport(track, cacheRoot, progress, legacyTransport(factory), keyResolver);
+    }
+    private static Session openTrackWithTransport(Stream.VideoTrack track, Path cacheRoot, Stream.Progress progress,
+                             RangeTransport transport, ContentKeyResolver keyResolver) throws Exception {
         if (track == null || track.url == null) throw new IOException("暂时无法获取本集播放信息");
         checkOpening(progress);
         List<URI> sources = new ArrayList<>();
         sources.add(checkedUri(track.url));
         if (track.publicDurationSeconds != null) trustedMediaUri(sources.get(0), false);
-        if (!track.encrypt && !track.backupUrls.isEmpty()) {
+        if (!track.backupUrls.isEmpty()) {
             trustedMediaUri(sources.get(0), false);
             for (String url : track.backupUrls) {
                 URI mirror = trustedMediaUri(checkedUri(url), false);
@@ -111,7 +154,7 @@ public final class ProgressiveMedia {
             }
         }
         Path dir = createSessionDirectory(cacheRoot);
-        Session session = new Session(sources, dir, progress, factory);
+        Session session = new Session(sources, dir, progress, transport);
         try {
             session.initialize(track, progress, keyResolver);
             checkOpening(progress);
@@ -124,6 +167,85 @@ public final class ProgressiveMedia {
         }
     }
 
+    private static final RangeTransport OKHTTP_TRANSPORT = (uri, from, count) -> {
+        Request request;
+        try {
+            request = new Request.Builder()
+                    .url(uri.toString())
+                    .header("User-Agent", "Mozilla/5.0")
+                    .header("Accept-Encoding", "identity")
+                    .header("Range", "bytes=" + from + "-" + (from + count - 1))
+                    .build();
+        } catch (IllegalArgumentException invalid) {
+            throw new TerminalFailure("媒体地址无效");
+        }
+        Call call = MEDIA_HTTP.newCall(request);
+        return new RangeExchange() {
+            private volatile Response response;
+            private volatile boolean cancelled;
+            @Override public int responseCode() throws IOException {
+                if (cancelled) throw cancelled();
+                Response res = call.execute();
+                response = res;
+                if (cancelled) {
+                    res.close();
+                    throw cancelled();
+                }
+                return res.code();
+            }
+            @Override public String header(String name) {
+                Response res = response;
+                return res == null ? null : res.header(name);
+            }
+            @Override public long contentLength() {
+                Response res = response;
+                ResponseBody body = res == null ? null : res.body();
+                return body == null ? -1L : body.contentLength();
+            }
+            @Override public InputStream inputStream() throws IOException {
+                Response res = response;
+                ResponseBody body = res == null ? null : res.body();
+                if (body == null) throw new EOFException("媒体分段响应为空");
+                return body.byteStream();
+            }
+            @Override public void cancel() {
+                cancelled = true;
+                call.cancel();
+                Response res = response;
+                if (res != null) {
+                    try { res.close(); } catch (Exception ignored) { }
+                }
+            }
+            @Override public void close() {
+                Response res = response;
+                response = null;
+                if (res != null) {
+                    try { res.close(); } catch (Exception ignored) { }
+                }
+            }
+        };
+    };
+
+    private static RangeTransport legacyTransport(ConnectionFactory factory) {
+        return (uri, from, count) -> {
+            HttpURLConnection connection = factory.open(uri);
+            connection.setConnectTimeout(8000);
+            connection.setReadTimeout(10000);
+            connection.setInstanceFollowRedirects(false);
+            connection.setRequestProperty("User-Agent", "Mozilla/5.0");
+            connection.setRequestProperty("Accept-Encoding", "identity");
+            connection.setRequestProperty("Range", "bytes=" + from + "-" + (from + count - 1));
+            return new RangeExchange() {
+                @Override public int responseCode() throws IOException { return connection.getResponseCode(); }
+                @Override public String header(String name) { return connection.getHeaderField(name); }
+                @Override public long contentLength() { return connection.getContentLengthLong(); }
+                @Override public InputStream inputStream() throws IOException { return connection.getInputStream(); }
+                @Override public void cancel() { connection.disconnect(); }
+                @Override public void close() { connection.disconnect(); }
+            };
+        };
+    }
+
     public static final class Session implements Closeable {
         private final List<URI> sources;
         private int activeSource;
@@ -131,7 +253,7 @@ public final class ProgressiveMedia {
         private Map<String, String> representation = Collections.emptyMap();
         private final Path dir;
         private final Stream.Progress progress;
-        private final ConnectionFactory factory;
+        private final RangeTransport transport;
         private final ReentrantLock fetchLock = new ReentrantLock(true);
         private final Set<Reader> readers = new HashSet<>();
         private final Map<Long, CacheBlock> blocks = new LinkedHashMap<>();
@@ -150,8 +272,8 @@ public final class ProgressiveMedia {
         private byte[] clearMoov;
         private byte[] key;
 
-        private Session(List<URI> sources, Path dir, Stream.Progress progress, ConnectionFactory factory) {
-            this.sources = sources; this.dir = dir; this.progress = progress; this.factory = factory;
+        private Session(List<URI> sources, Path dir, Stream.Progress progress, RangeTransport transport) {
+            this.sources = sources; this.dir = dir; this.progress = progress; this.transport = transport;
             defaultReader = new Reader(this);
             readers.add(defaultReader);
         }
@@ -391,9 +513,11 @@ public final class ProgressiveMedia {
         private byte[] fetchRetrying(Reader reader, long from, int count, boolean first) throws IOException {
             long delay = retryBaseMillis;
             int candidate = activeSource;
+            boolean canSwitchMirror = sources.size() > 1 && (first || !representation.isEmpty());
             for (int attempt = 1; ; attempt++) {
                 IOException failure;
-                try { return fetch(reader, from, count, first, candidate); }
+                boolean allowPublicRedirectFallback = !canSwitchMirror || attempt >= sources.size();
+                try { return fetch(reader, from, count, first, candidate, allowPublicRedirectFallback); }
                 catch (SocketTimeoutException timeout) { failure = timeout; }   // an InterruptedIOException, but not a cancel
                 catch (InterruptedIOException cancelled) { throw cancelled; }
                 catch (TerminalFailure | UnsupportedException | SSLException terminal) { throw terminal; }
@@ -402,8 +526,12 @@ public final class ProgressiveMedia {
                 if (attempt >= FETCH_ATTEMPTS) throw failure;
                 boolean transientCdn = failure instanceof SocketTimeoutException || failure instanceof SocketException
                         || failure instanceof EOFException || failure instanceof UnknownHostException || failure instanceof CdnUnavailable;
-                if (transientCdn && sources.size() > 1 && (first || !representation.isEmpty())) {
-                    candidate = (candidate + 1) % sources.size();
+                if (transientCdn) {
+                    if (canSwitchMirror) {
+                        candidate = (candidate + 1) % sources.size();
+                    } else if (first && attempt >= 3) {
+                        throw failure;
+                    }
                 } else if (first) throw failure;
                 long until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delay);
                 while (System.nanoTime() < until) {
@@ -415,35 +543,39 @@ public final class ProgressiveMedia {
             }
         }
 
-        private byte[] fetch(Reader reader, long from, int count, boolean first, int candidate) throws IOException {
+        private byte[] fetch(Reader reader, long from, int count, boolean first, int candidate,
+                             boolean allowPublicRedirectFallback) throws IOException {
             if (count <= 0) throw unsupported();
             URI next = sources.get(candidate);
             for (int redirect = 0; redirect <= 5; redirect++) {
                 reader.check();
-                HttpURLConnection connection;
-                try { connection = factory.open(next); }
+                RangeExchange exchange;
+                try { exchange = transport.open(next, from, count); }
                 catch (IOException failure) { reader.check(); throw sanitized(failure, "媒体连接暂时失败，请重试"); }
                 try {
-                    reader.attach(connection);
-                    connection.setConnectTimeout(8000); connection.setReadTimeout(10000);
-                    connection.setInstanceFollowRedirects(false);
-                    connection.setRequestProperty("User-Agent", "Mozilla/5.0");
-                    connection.setRequestProperty("Accept-Encoding", "identity");
-                    connection.setRequestProperty("Range", "bytes=" + from + "-" + (from + count - 1));
-                    int code = connection.getResponseCode();
+                    reader.attach(exchange);
+                    int code = exchange.responseCode();
                     reader.check();
-                    if (connection.getHeaderField("Retry-After") != null)
+                    if (exchange.header("Retry-After") != null)
                         throw new TerminalFailure("媒体服务要求稍后重试");
                     if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
-                        String location = connection.getHeaderField("Location");
+                        String location = exchange.header("Location");
                         if (location == null || redirect == 5) throw new TerminalFailure("媒体重定向异常");
                         URI target = checkedUri(next.resolve(location).toString());
                         try { next = trustedMediaUri(target, true); }
                         catch (IllegalArgumentException failure) { throw new TerminalFailure("媒体重定向异常"); }
                         catch (TerminalFailure rejected) {
                             // 落地域不在白名单，但地址形状正常（https + 443）：这是 CDN 按省份/边缘
-                            // 调度的常见情况，按抖动处理交给重试换一条源，而不是整集判失败。
-                            // 形状不正常的跳转（明文、怪端口、带 fragment）仍然终态，绝不转向镜像。
+                            // 调度的常见情况。有未尝试的备用源时先切备用源；若所有备用源都走完（或仅单源），
+                            // 对合法公网 HTTPS 443 落地域允许无认证 Range 跟随，避免误杀各省边缘节点。
+                            // 形状不正常的跳转（明文、怪端口、带 fragment、私网/保留后缀）仍然终态。
+                            if (!allowPublicRedirectFallback && sources.size() > 1 && wellFormedRedirect(target)) {
+                                throw new CdnUnavailable();
+                            }
+                            if (isSafePublicHttpsRedirect(target)) {
+                                next = target;
+                                continue;
+                            }
                             if (sources.size() > 1 && wellFormedRedirect(target)) throw new CdnUnavailable();
                             throw rejected;
                         }
@@ -452,7 +584,7 @@ public final class ProgressiveMedia {
                     if (code == 500 || code == 502 || code == 503 || code == 504) throw new CdnUnavailable();
                     if (code >= 400) throw new TerminalFailure("媒体请求失败（HTTP " + code + "）");
                     if (code != 206) throw unsupported();
-                    String contentRange = connection.getHeaderField("Content-Range");
+                    String contentRange = exchange.header("Content-Range");
                     Matcher range = CONTENT_RANGE.matcher(contentRange == null ? "" : contentRange);
                     if (!range.matches()) throw unsupported();
                     long start, end, total;
@@ -462,16 +594,16 @@ public final class ProgressiveMedia {
                     if (start != from || end != from + count - 1 || total < 16 || total > MAX_SOURCE_BYTES
                             || end >= total || (length >= 0 && total != length)) throw unsupported();
                     Map<String, String> digests = sources.size() == 1 ? Collections.emptyMap()
-                            : representationDigests(connection.getHeaderField("Repr-Digest"));
+                            : representationDigests(exchange.header("Repr-Digest"));
                     boolean switching = !first && candidate != activeSource;
                     if (!first && !representation.isEmpty() && (!digests.isEmpty() || switching || switchedDuringRead)
                             && !sameRepresentation(representation, digests)) throw new TerminalFailure("媒体内容校验不一致");
-                    long declared = connection.getContentLengthLong();
+                    long declared = exchange.contentLength();
                     if (declared >= 0 && declared != count) throw new IOException("媒体分段长度异常");
-                    String encoding = connection.getHeaderField("Content-Encoding");
+                    String encoding = exchange.header("Content-Encoding");
                     if (encoding != null && !encoding.isEmpty() && !"identity".equalsIgnoreCase(encoding)) throw unsupported();
                     byte[] bytes = new byte[count]; int done = 0;
-                    try (InputStream input = connection.getInputStream()) {
+                    try (InputStream input = exchange.inputStream()) {
                         while (done < count) {
                             reader.check(); int n = input.read(bytes, done, count - done);
                             if (n < 0) throw new EOFException("媒体分段下载不完整");
@@ -494,7 +626,7 @@ public final class ProgressiveMedia {
                     if (failure instanceof UnsupportedException || failure instanceof InterruptedIOException
                             || failure instanceof TerminalFailure || failure instanceof CdnUnavailable) throw failure;
                     throw sanitized(failure, "媒体分段暂时读取失败，请重试");
-                } finally { reader.detach(connection); connection.disconnect(); }
+                } finally { reader.detach(exchange); exchange.close(); }
             }
             throw new IOException("媒体重定向异常");
         }
@@ -529,7 +661,7 @@ public final class ProgressiveMedia {
         private final Session session;
         private final Object connectionGuard = new Object();
         private volatile boolean closed;
-        private HttpURLConnection connection;
+        private RangeExchange exchange;
         private Sample lastSample;
         private byte[] lastPlain;
         private Reader(Session session) { this.session = session; }
@@ -540,16 +672,16 @@ public final class ProgressiveMedia {
             if (closed || session.closed || Thread.currentThread().isInterrupted()) throw cancelled();
             if (session.opening) checkOpening(session.progress);
         }
-        private void attach(HttpURLConnection value) throws IOException {
-            synchronized (connectionGuard) { check(); connection = value; }
+        private void attach(RangeExchange value) throws IOException {
+            synchronized (connectionGuard) { check(); exchange = value; }
         }
-        private void detach(HttpURLConnection value) {
-            synchronized (connectionGuard) { if (connection == value) connection = null; }
+        private void detach(RangeExchange value) {
+            synchronized (connectionGuard) { if (exchange == value) exchange = null; }
         }
         @Override public void close() {
-            HttpURLConnection old;
-            synchronized (connectionGuard) { closed = true; old = connection; connection = null; }
-            if (old != null) old.disconnect();
+            RangeExchange old;
+            synchronized (connectionGuard) { closed = true; old = exchange; exchange = null; }
+            if (old != null) old.cancel();
             synchronized (session.readers) { session.readers.remove(this); }
             // The read lock is intentionally not acquired: close must unblock network IO immediately.
         }
@@ -653,7 +785,34 @@ public final class ProgressiveMedia {
     /** 302 目标的形状是否正常：https 且端口为 443（或未写）。用于区分「调度域没列进白名单」与「恶意跳转」。 */
     private static boolean wellFormedRedirect(URI target) {
         return "https".equalsIgnoreCase(target.getScheme())
-                && (target.getPort() == -1 || target.getPort() == 443);
+                && (target.getPort() == -1 || target.getPort() == 443)
+                && target.getUserInfo() == null
+                && target.getFragment() == null;
+    }
+
+    /**
+     * 公网 HTTPS 443 落地域兜底判定：拒绝裸 IP、localhost 及保留/内网后缀（如 .invalid/.local），
+     * 仅放行公网域名（含点且顶级域为 2 位及以上字母），用于兼容各省新上线边缘 CDN 节点。
+     */
+    static boolean isSafePublicHttpsRedirect(URI target) {
+        if (!wellFormedRedirect(target)) return false;
+        String host = target.getHost();
+        if (host == null) return false;
+        host = host.toLowerCase(java.util.Locale.ROOT);
+        while (host.endsWith(".")) host = host.substring(0, host.length() - 1);
+        if (host.isEmpty() || host.equals("localhost") || host.indexOf(':') >= 0) return false;
+        for (String suffix : BLOCKED_REDIRECT_SUFFIXES) {
+            if (host.endsWith(suffix)) return false;
+        }
+        int dot = host.lastIndexOf('.');
+        if (dot <= 0 || dot == host.length() - 1) return false;
+        String tld = host.substring(dot + 1);
+        if (tld.length() < 2) return false;
+        for (int i = 0; i < tld.length(); i++) {
+            char c = tld.charAt(i);
+            if (c < 'a' || c > 'z') return false;
+        }
+        return true;
     }
 
     /** 把被拒地址压缩成可诊断的最小形态：`https:smtcdns.net:-1` / `http:example.com:8080 #fragment`。 */

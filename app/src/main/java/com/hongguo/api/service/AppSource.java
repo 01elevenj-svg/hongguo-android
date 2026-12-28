@@ -167,6 +167,7 @@ public final class AppSource {
         PlaybackAttempts attempts = new PlaybackAttempts(guest != null, deadline, budgetMs);
         PlaybackIdentityCache playbackIdentity = playbackIdentities;
         PlaybackIdentityCache.Snapshot cached = playbackIdentity.snapshot();
+        boolean usedCachedIdentity = cached.identity != null;
         PlaybackDevice.Identity identity = cached.identity;
         if (identity == null) identity = PlaybackDevice.freshWithHardware(playbackIdentity.hardware);
 
@@ -191,6 +192,39 @@ public final class AppSource {
         }
 
         byte[] body = Json.stringify(payload(vid)).getBytes(StandardCharsets.UTF_8);
+        for (int pass = 0; pass < 2; pass++) {
+            Stream.VideoTrack resolved = tryNativeRoutes(vid, quality, body, identity, cached, attempts, guest, deadline);
+            if (resolved != null) return resolved;
+            checkPlaybackCancellation();
+            // 仅当本次复用的是旧缓存匿名身份且全部原生线路返回空/模型失效、且仍有充足预算时，
+            // 当次就地重注册新身份再尝试一轮，避免连续刷剧时必须手动点「重新播放」。
+            boolean canRefreshStaleIdentity = pass == 0 && usedCachedIdentity
+                    && (attempts.empty || attempts.invalidModel || attempts.modelError != null)
+                    && !(attempts.modelError instanceof UnsupportedPlaybackFormatException)
+                    && attempts.hardError == null
+                    && (deadline - System.nanoTime()) >= TimeUnit.SECONDS.toNanos(4);
+            if (!canRefreshStaleIdentity) break;
+            cached.forget(identity);
+            cached = playbackIdentity.snapshot();
+            identity = cached.identity != null ? cached.identity
+                    : PlaybackDevice.freshWithHardware(playbackIdentity.hardware);
+            usedCachedIdentity = false;
+            attempts = new PlaybackAttempts(guest != null, deadline, budgetMs);
+        }
+        checkPlaybackCancellation();
+        if (attempts.canUseGuest()) {
+            if (System.nanoTime() >= deadline) throw new SocketTimeoutException("播放取流超时");
+            Stream.VideoTrack track = guest.get(seriesId, vid, deadline);
+            checkPlaybackCancellation();
+            if (System.nanoTime() >= deadline) throw new SocketTimeoutException("播放取流超时");
+            return track;
+        }
+        throw attempts.finishFailure(identity, cached);
+    }
+
+    private static Stream.VideoTrack tryNativeRoutes(String vid, String quality, byte[] body,
+            PlaybackDevice.Identity identity, PlaybackIdentityCache.Snapshot cached,
+            PlaybackAttempts attempts, PublicPlayback guest, long deadline) throws Exception {
         // Try the single-episode endpoints before preload and other batches, all in one session.
         for (ModelRoute route : ModelRoute.values()) {
             SinglePlayback reader = route.reader;
@@ -241,15 +275,7 @@ public final class AppSource {
                 attempts.record(error, identity, cached);
             }
         }
-        checkPlaybackCancellation();
-        if (attempts.canUseGuest()) {
-            if (System.nanoTime() >= deadline) throw new SocketTimeoutException("播放取流超时");
-            Stream.VideoTrack track = guest.get(seriesId, vid, deadline);
-            checkPlaybackCancellation();
-            if (System.nanoTime() >= deadline) throw new SocketTimeoutException("播放取流超时");
-            return track;
-        }
-        throw attempts.finishFailure(identity, cached);
+        return null;
     }
 
     private static Stream.VideoTrack nativeResult(Stream.VideoTrack track, PlaybackDevice.Identity identity,
@@ -817,7 +843,8 @@ public final class AppSource {
                     t.encrypt = !spade.isEmpty();
                     t.definition = r.quality.isEmpty() ? "?" : r.quality;
                     t.size = r.size;
-                    if (seed != null || t.encrypt || !declaredPlain(r.item)) return t;
+                    // 未声明加密状态的回退明文档位不附带备用源；加密档位与显式明文档位均收集同档位镜像。
+                    if (!t.encrypt && !declaredPlain(r.item)) return t;
                     selected = t;
                 } catch (Exception ex) {
                     last = ex;
@@ -1605,11 +1632,14 @@ public final class AppSource {
         return m.find() ? Integer.parseInt(m.group(1)) : 0;
     }
 
-    /** main_url / backup_url / backup_url_list 的候选序列。 */
+    /** main_url / backup_url / backup_url_1..3 / backup_url_list 的候选序列。 */
     private static List<String> urlCandidates(Map<String, Object> item) {
         List<String> out = new ArrayList<>();
         addStr(out, item.get("main_url"));
         addStr(out, item.get("backup_url"));
+        addStr(out, item.get("backup_url_1"));
+        addStr(out, item.get("backup_url_2"));
+        addStr(out, item.get("backup_url_3"));
         Object list = item.get("backup_url_list");
         if (list instanceof List) {
             for (Object o : (List<?>) list) addStr(out, o);
