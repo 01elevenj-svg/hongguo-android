@@ -576,23 +576,6 @@ public class PlaybackRecoveryTest {
         } finally { release.countDown(); worker.shutdownNow(); assertTrue(worker.awaitTermination(3, TimeUnit.SECONDS)); }
     }
 
-    @Test public void staleCachedIdentityRefreshesOnceInSameRequest() throws Exception {
-        emptyCompatibilityRoutes();
-        List<PlaybackDevice.Identity> seen = new ArrayList<>();
-        AppSource.setSinglePlaybackForTest((vid, quality, identity, deadline) -> {
-            seen.add(identity);
-            if ("1".equals(vid)) return track;
-            if (identity.deviceId.endsWith("1")) throw new AppSource.EmptyPlaybackResponseException();
-            return track;
-        });
-        assertSame(track, AppSource.fetch("1", "auto"));
-        assertSame(track, AppSource.fetch("2", "auto"));
-        assertEquals(2, registrations.get());
-        assertEquals(3, seen.size());
-        assertSame(seen.get(0), seen.get(1));
-        assertNotSame(seen.get(0), seen.get(2));
-    }
-
     @Test public void mediaAndModelErrorsShowSpecificMessagesInsteadOfNetworkBlame() {
         String redirectMsg = com.hongguo.android.DramaRepositoryKt.readableFailure(
                 new java.io.IOException("不受支持的媒体地址"), "准备播放");

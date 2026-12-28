@@ -167,7 +167,6 @@ public final class AppSource {
         PlaybackAttempts attempts = new PlaybackAttempts(guest != null, deadline, budgetMs);
         PlaybackIdentityCache playbackIdentity = playbackIdentities;
         PlaybackIdentityCache.Snapshot cached = playbackIdentity.snapshot();
-        boolean usedCachedIdentity = cached.identity != null;
         PlaybackDevice.Identity identity = cached.identity;
         if (identity == null) identity = PlaybackDevice.freshWithHardware(playbackIdentity.hardware);
 
@@ -192,25 +191,8 @@ public final class AppSource {
         }
 
         byte[] body = Json.stringify(payload(vid)).getBytes(StandardCharsets.UTF_8);
-        for (int pass = 0; pass < 2; pass++) {
-            Stream.VideoTrack resolved = tryNativeRoutes(vid, quality, body, identity, cached, attempts, guest, deadline);
-            if (resolved != null) return resolved;
-            checkPlaybackCancellation();
-            // 仅当本次复用的是旧缓存匿名身份且全部原生线路返回空/模型失效、且仍有充足预算时，
-            // 当次就地重注册新身份再尝试一轮，避免连续刷剧时必须手动点「重新播放」。
-            boolean canRefreshStaleIdentity = pass == 0 && usedCachedIdentity
-                    && (attempts.empty || attempts.invalidModel || attempts.modelError != null)
-                    && !(attempts.modelError instanceof UnsupportedPlaybackFormatException)
-                    && attempts.hardError == null
-                    && (deadline - System.nanoTime()) >= TimeUnit.SECONDS.toNanos(4);
-            if (!canRefreshStaleIdentity) break;
-            cached.forget(identity);
-            cached = playbackIdentity.snapshot();
-            identity = cached.identity != null ? cached.identity
-                    : PlaybackDevice.freshWithHardware(playbackIdentity.hardware);
-            usedCachedIdentity = false;
-            attempts = new PlaybackAttempts(guest != null, deadline, budgetMs);
-        }
+        Stream.VideoTrack resolved = tryNativeRoutes(vid, quality, body, identity, cached, attempts, guest, deadline);
+        if (resolved != null) return resolved;
         checkPlaybackCancellation();
         if (attempts.canUseGuest()) {
             if (System.nanoTime() >= deadline) throw new SocketTimeoutException("播放取流超时");

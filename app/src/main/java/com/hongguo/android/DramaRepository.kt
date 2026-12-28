@@ -332,7 +332,14 @@ class DramaRepository {
                 }
                 listener.update("resolving", 0, -1)
                 val track = try {
-                    episode.fetchTrack(seriesId, quality)
+                    try {
+                        episode.fetchTrack(seriesId, quality)
+                    } catch (empty: AppSource.EmptyPlaybackResponseException) {
+                        // 缓存的匿名设备身份失效时，AppSource 已自动清除旧身份；这里无感重取一次以注册新身份。
+                        if (listener.isCancelled() || !context.isActive) throw empty
+                        context.ensureActive()
+                        episode.fetchTrack(seriesId, quality)
+                    }
                 } catch (failure: Exception) {
                     context.ensureActive()
                     if (episode.albumId.isEmpty() && quality.isEmpty() && failure !is CancellationException &&
