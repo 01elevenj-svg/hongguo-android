@@ -1,0 +1,120 @@
+name: Build Windows Desktop App
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'desktop/**'
+      - 'settings.gradle.kts'
+      - 'build.gradle.kts'
+      - '.github/workflows/build-desktop-windows.yml'
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Run desktop unit tests & build distribution
+        run: .\gradlew.bat :desktop:test :desktop:installDist --stacktrace
+
+      - name: Convert logo.png to Windows ICO
+        shell: pwsh
+        run: |
+          python -c "
+          import struct, pathlib
+          png = pathlib.Path('docs/images/logo.png').read_bytes()
+          # PNG-in-ICO format supported natively by Windows Vista+ and jpackage
+          header = struct.pack('<HHH', 0, 1, 1)
+          entry = struct.pack('<BBBBHHII', 0, 0, 0, 0, 1, 32, len(png), 22)
+          pathlib.Path('desktop/build/hongguo.ico').write_bytes(header + entry + png)
+          "
+
+      - name: Package portable Windows app image with jpackage
+        shell: pwsh
+        run: |
+          $libDir = "desktop\build\install\HongguoDesktop\lib"
+          $mainJar = (Get-ChildItem $libDir -Filter "desktop*.jar" | Select-Object -First 1).Name
+          if (-not $mainJar) { throw "Cannot find desktop jar in $libDir" }
+          Write-Output "Main jar: $mainJar"
+          $outDir = "desktop\build\jpackage"
+          if (Test-Path $outDir) { Remove-Item $outDir -Recurse -Force }
+          jpackage `
+            --type app-image `
+            --name "HongguoDesktop" `
+            --app-version "0.9.4" `
+            --vendor "HongguoDesktop" `
+            --description "有个果短剧桌面版" `
+            --icon "desktop\build\hongguo.ico" `
+            --input $libDir `
+            --main-jar $mainJar `
+            --main-class "com.hongguo.desktop.DesktopMainKt" `
+            --dest $outDir `
+            --add-modules "java.base,java.desktop,java.logging,java.naming,java.xml,jdk.httpserver,jdk.crypto.ec,jdk.crypto.cryptoki,jdk.unsupported" `
+            --java-options "-Dfile.encoding=UTF-8" `
+            --java-options "-Xms64m" `
+            --java-options "-Xmx512m"
+
+      - name: Smoke test packaged HongguoDesktop.exe
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "desktop\build\jpackage\HongguoDesktop\HongguoDesktop.exe"
+          $proc = Start-Process -FilePath $exe -ArgumentList "--headless","--port","18923" -PassThru
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 25; $i++) {
+              Start-Sleep -Milliseconds 500
+              try {
+                $hb = Invoke-RestMethod -Uri "http://127.0.0.1:18923/api/heartbeat" -TimeoutSec 2
+                if ($hb.ok -eq $true) { $ok = $true; break }
+              } catch {}
+            }
+            if (-not $ok) { throw "Smoke test failed: heartbeat did not respond" }
+            $html = (Invoke-WebRequest -Uri "http://127.0.0.1:18923/" -UseBasicParsing).Content
+            if (-not $html.Contains("有个果")) { throw "Smoke test failed: index.html unexpected" }
+            Write-Output "Smoke test PASSED!"
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
+
+      - name: Compress portable ZIP
+        shell: pwsh
+        run: |
+          $readme = @"
+          有个果 · Windows 电脑版（免安装绿色版）
+          ========================================
+
+          使用方法：
+          1. 解压整个文件夹到任意位置（请勿单独拖出 exe 文件，需与同目录的 app 和 runtime 文件夹在一起）。
+          2. 双击运行 HongguoDesktop.exe，会自动弹出独立的桌面应用窗口。
+          3. 关闭窗口约 5 秒后后台服务会自动退出，不占系统资源。
+
+          刷剧快捷键：
+          - 鼠标滚轮 / 方向键 ↑↓ ：切换上一集 / 下一集
+          - 空格键 (Space)        ：播放 / 暂停
+          - 方向键 ← / →          ：快退 / 快进 5 秒
+          - 长按方向键 →          ：临时 2x 倍速播放
+          - D / M / F / Esc       ：弹幕开关 / 静音 / 全屏 / 返回
+
+          数据与下载位置：
+          - 追剧收藏与历史记录：%APPDATA%\HongguoDesktop\library.json
+          - 下载的 MP4 默认保存：%USERPROFILE%\Downloads\HongguoDrama\
+          "@
+          Set-Content -Path "desktop\build\jpackage\HongguoDesktop\使用说明.txt" -Value $readme -Encoding UTF8
+          Compress-Archive -Path "desktop\build\jpackage\HongguoDesktop" -DestinationPath "desktop\build\HongguoDesktop-Windows-Portable.zip" -Force
+
+      - name: Upload Windows portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hongguo-desktop-windows-portable
+          path: desktop/build/HongguoDesktop-Windows-Portable.zip
+          if-no-files-found: error
