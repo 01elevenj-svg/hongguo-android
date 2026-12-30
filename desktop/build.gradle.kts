@@ -17,36 +17,33 @@ application {
     mainClass.set("com.hongguo.desktop.DesktopMainKt")
 }
 
-val appJavaRoot = file("../app/src/main/java")
+val syncSharedCore by tasks.registering(Sync::class) {
+    from(file("../app/src/main/java")) {
+        include(
+            "com/hongguo/api/**/*.java",
+            "com/hongguo/api/**/*.kt",
+            "com/hongguo/account/protocol/**/*.kt",
+            "com/hongguo/android/comments/**/*.kt",
+            "com/hongguo/android/danmaku/DanmakuRepository.kt",
+            "com/hongguo/android/danmaku/DanmakuBadge.kt",
+            "com/hongguo/android/danmaku/DanmakuEmoji.kt",
+        )
+    }
+    into(layout.buildDirectory.dir("generated-core-src"))
+}
 
 sourceSets {
     main {
-        java {
-            setSrcDirs(listOf("src/main/java", appJavaRoot))
-            include(
-                "android/**/*.java",
-                "androidx/**/*.java",
-                "com/hongguo/android/BuildConfig.java",
-                "com/hongguo/api/**/*.java",
-            )
-        }
-        kotlin {
-            setSrcDirs(listOf("src/main/kotlin", appJavaRoot))
-            include(
-                "com/hongguo/desktop/**/*.kt",
-                "com/hongguo/api/**/*.kt",
-                "com/hongguo/account/protocol/**/*.kt",
-                "com/hongguo/android/comments/**/*.kt",
-                "com/hongguo/android/danmaku/DanmakuRepository.kt",
-                "com/hongguo/android/danmaku/DanmakuBadge.kt",
-                "com/hongguo/android/danmaku/DanmakuEmoji.kt",
-            )
-        }
+        java.srcDirs("src/main/java", syncSharedCore)
+        kotlin.srcDirs("src/main/kotlin", syncSharedCore)
     }
     test {
         kotlin.srcDirs("src/test/kotlin")
     }
 }
+
+tasks.named("compileKotlin") { dependsOn(syncSharedCore) }
+tasks.named("compileJava") { dependsOn(syncSharedCore) }
 
 tasks.named<ProcessResources>("processResources") {
     from(file("../app/src/main/assets")) {
